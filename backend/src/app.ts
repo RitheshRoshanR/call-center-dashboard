@@ -81,6 +81,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
   const app = Fastify({
     logger: options.logger ?? buildLoggerConfig(env),
+    trustProxy: true,
     bodyLimit: env.BODY_LIMIT_BYTES,
     requestTimeout: env.REQUEST_TIMEOUT_MS,
     connectionTimeout: env.CONNECTION_TIMEOUT_MS,

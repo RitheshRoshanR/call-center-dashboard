@@ -11,11 +11,12 @@ interface StreamSubscriber {
 export interface SseHubOptions {
   heartbeatIntervalMs?: number;
   debounceMs?: number;
+  syncIntervalMs?: number;
 }
 
 /**
  * In-memory SSE pub/sub hub with per-run serialization, debounce coalescing,
- * and monotonic versioning so stale projections are never delivered out of order.
+ * cross-instance PostgreSQL change detection, and monotonic versioning.
  */
 export class SseHub {
   private readonly subscribers = new Set<StreamSubscriber>();
@@ -23,14 +24,19 @@ export class SseHub {
   private readonly inFlightRuns = new Set<string>();
   private readonly dirtyRuns = new Set<string>();
   private readonly runVersions = new Map<string, number>();
+  private readonly observedRunSignatures = new Map<string, string>();
+  private observedGlobalSignature: string | null = null;
   private runsListTimer: NodeJS.Timeout | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private syncTimer: NodeJS.Timeout | null = null;
+  private syncInFlight = false;
   private eventSeq = 0;
 
   private readonly prisma: PrismaClient;
   private readonly slaTargetSeconds: number;
   private readonly slaAlertThresholdPercent: number;
   private readonly debounceMs: number;
+  private readonly syncIntervalMs: number;
 
   constructor(
     prisma: PrismaClient,
@@ -42,6 +48,7 @@ export class SseHub {
     this.slaTargetSeconds = slaTargetSeconds;
     this.slaAlertThresholdPercent = slaAlertThresholdPercent;
     this.debounceMs = options.debounceMs ?? 80;
+    this.syncIntervalMs = options.syncIntervalMs ?? 500;
 
     const heartbeatMs = options.heartbeatIntervalMs ?? 15_000;
     this.heartbeatTimer = setInterval(() => {
@@ -55,6 +62,9 @@ export class SseHub {
         } catch {
           this.subscribers.delete(sub);
         }
+      }
+      if (this.subscribers.size === 0) {
+        this.stopSyncWatcher();
       }
     }, heartbeatMs);
     this.heartbeatTimer.unref();
@@ -78,10 +88,113 @@ export class SseHub {
   addSubscriber(res: ServerResponse, runId: string | null): () => void {
     const sub: StreamSubscriber = { res, runId, lastSentVersion: -1 };
     this.subscribers.add(sub);
+    this.ensureSyncWatcher();
 
     return () => {
       this.subscribers.delete(sub);
+      if (this.subscribers.size === 0) {
+        this.stopSyncWatcher();
+      }
     };
+  }
+
+  private ensureSyncWatcher(): void {
+    if (this.syncTimer || this.syncIntervalMs <= 0) return;
+    if (typeof (this.prisma as { $queryRaw?: unknown }).$queryRaw !== 'function') return;
+
+    this.syncTimer = setInterval(() => {
+      void this.pollDatabaseChanges();
+    }, this.syncIntervalMs);
+    this.syncTimer.unref();
+  }
+
+  private stopSyncWatcher(): void {
+    if (this.syncTimer) {
+      clearInterval(this.syncTimer);
+      this.syncTimer = null;
+    }
+    this.observedRunSignatures.clear();
+    this.observedGlobalSignature = null;
+  }
+
+  private async pollDatabaseChanges(): Promise<void> {
+    if (this.syncInFlight || this.subscribers.size === 0) return;
+    this.syncInFlight = true;
+
+    try {
+      const subscribedRuns = new Set<string>();
+      let hasGlobalSubscribers = false;
+
+      for (const sub of this.subscribers) {
+        if (sub.res.writableEnded || sub.res.destroyed) continue;
+        if (sub.runId) {
+          subscribedRuns.add(sub.runId);
+        } else {
+          hasGlobalSubscribers = true;
+        }
+      }
+
+      if (subscribedRuns.size > 0) {
+        const runIds = [...subscribedRuns];
+        const rows = await this.prisma.$queryRaw<
+          Array<{ run_id: string; event_count: number; latest_created_at: Date | null }>
+        >`
+          SELECT
+            "run_id",
+            COUNT(*)::int AS event_count,
+            MAX("created_at") AS latest_created_at
+          FROM "events"
+          WHERE "run_id" = ANY(${runIds})
+          GROUP BY "run_id"
+        `;
+
+        const sigByRun = new Map<string, string>();
+        for (const row of rows) {
+          sigByRun.set(
+            row.run_id,
+            `${row.event_count}:${row.latest_created_at ? row.latest_created_at.toISOString() : ''}`,
+          );
+        }
+
+        for (const runId of runIds) {
+          const nextSig = sigByRun.get(runId) ?? '0:';
+          const prevSig = this.observedRunSignatures.get(runId);
+          this.observedRunSignatures.set(runId, nextSig);
+
+          if (prevSig !== undefined && prevSig !== nextSig) {
+            this.notifyRunUpdated(runId);
+          }
+        }
+      }
+
+      if (hasGlobalSubscribers) {
+        const globalRows = await this.prisma.$queryRaw<
+          Array<{ event_count: number; latest_created_at: Date | null }>
+        >`
+          SELECT
+            COUNT(*)::int AS event_count,
+            MAX("created_at") AS latest_created_at
+          FROM "events"
+        `;
+        const row = globalRows[0];
+        const nextGlobal = row
+          ? `${row.event_count}:${row.latest_created_at ? row.latest_created_at.toISOString() : ''}`
+          : '0:';
+        const prevGlobal = this.observedGlobalSignature;
+        this.observedGlobalSignature = nextGlobal;
+
+        if (prevGlobal !== null && prevGlobal !== nextGlobal && !this.runsListTimer) {
+          this.runsListTimer = setTimeout(() => {
+            this.runsListTimer = null;
+            void this.broadcastRunsList();
+          }, Math.max(this.debounceMs, 120));
+        }
+      }
+    } catch {
+      // Transient database polling errors must not disrupt active SSE streams
+    } finally {
+      this.syncInFlight = false;
+    }
   }
 
   sendEvent(
@@ -225,6 +338,7 @@ export class SseHub {
   }
 
   closeAll(): void {
+    this.stopSyncWatcher();
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
