@@ -1,0 +1,64 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Event {
+  id         String   @id @default(cuid())
+  eventId    String   @map("event_id")
+  runId      String   @map("run_id")
+  type       String
+  occurredAt DateTime @map("occurred_at") @db.Timestamptz(3)
+  callId     String?  @map("call_id")
+  agentId    String?  @map("agent_id")
+  payload    Json
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@unique([runId, eventId])
+  @@index([runId])
+  @@index([callId])
+  @@index([agentId])
+  @@index([occurredAt])
+  @@index([runId, occurredAt])
+  @@index([runId, callId])
+  @@index([runId, agentId])
+  @@map("events")
+}
+
+model Call {
+  id         String    @id @default(cuid())
+  runId      String    @map("run_id")
+  callId     String    @map("call_id")
+  caller     String?
+  queue      String?
+  queuedAt   DateTime? @map("queued_at") @db.Timestamptz(3)
+  ringingAt  DateTime? @map("ringing_at") @db.Timestamptz(3)
+  answeredAt DateTime? @map("answered_at") @db.Timestamptz(3)
+  endedAt    DateTime? @map("ended_at") @db.Timestamptz(3)
+  endReason  String?   @map("end_reason")
+  agentId    String?   @map("agent_id")
+
+  @@unique([runId, callId])
+  @@index([runId])
+  @@index([callId])
+  @@index([agentId])
+  @@map("calls")
+}
+
+model Agent {
+  id       String    @id @default(cuid())
+  runId    String    @map("run_id")
+  agentId  String    @map("agent_id")
+  name     String?
+  status   String?
+  statusAt DateTime? @map("status_at") @db.Timestamptz(3)
+
+  @@unique([runId, agentId])
+  @@index([runId])
+  @@index([agentId])
+  @@map("agents")
+}
