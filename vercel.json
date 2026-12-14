@@ -14,8 +14,7 @@
       "root": "backend",
       "framework": "fastify",
       "entrypoint": "src/server.ts",
-      "installCommand": "npm ci --include=dev",
-      "buildCommand": "npx prisma generate && npm run build"
+      "installCommand": "npm ci --include=dev"
     }
   },
   "rewrites": [
