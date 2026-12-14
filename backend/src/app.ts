@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import cors from '@fastify/cors';
 import type { PrismaClient } from '@prisma/client';
 import Fastify, {
@@ -312,4 +313,33 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   });
 
   return app;
+}
+
+let vercelAppPromise: Promise<FastifyInstance> | null = null;
+
+function getVercelApp(): Promise<FastifyInstance> {
+  if (!vercelAppPromise) {
+    vercelAppPromise = buildApp()
+      .then(async (instance) => {
+        await instance.ready();
+        return instance;
+      })
+      .catch((err) => {
+        vercelAppPromise = null;
+        throw err;
+      });
+  }
+  return vercelAppPromise;
+}
+
+/**
+ * Vercel Node.js Function default handler forwarding raw HTTP requests
+ * (including raw webhook bodies and hijacked SSE streams) to Fastify.
+ */
+export default async function handler(
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  const app = await getVercelApp();
+  app.server.emit('request', req, res);
 }
