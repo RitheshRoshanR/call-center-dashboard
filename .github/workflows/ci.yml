@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: call_center
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d call_center"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/call_center
+      WEBHOOK_SECRET: ci-test-webhook-secret
+      CORS_ORIGIN: http://localhost:5173
+      SLA_TARGET_SECONDS: "20"
+      SLA_ALERT_THRESHOLD_PERCENT: "80"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install backend dependencies
+        run: npm --prefix backend ci
+
+      - name: Run database migrations
+        run: npm --prefix backend run prisma:migrate:deploy
+
+      - name: Backend typecheck, build, and tests
+        run: |
+          npm --prefix backend run typecheck
+          npm --prefix backend run build
+          npm --prefix backend test
+
+      - name: Install frontend dependencies
+        run: npm --prefix frontend ci
+
+      - name: Frontend build, tests, and runtime audit
+        run: |
+          npm --prefix frontend run build
+          npm --prefix frontend test
+          npm --prefix frontend audit --omit=dev
